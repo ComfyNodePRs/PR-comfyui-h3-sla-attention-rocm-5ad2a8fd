@@ -48,12 +48,17 @@ your own dense baseline before trusting the "faster" default assumption.
 from __future__ import annotations
 
 import importlib
+import json
 import logging
+import os
+import re
+import struct
 
 import torch
 
 from .block_map import get_block_map, get_protected_block_ranges
 from .kernel import block_sparse_attention
+from .spark import grouped_attention, key_order
 
 log = logging.getLogger("H3Utils")
 
@@ -251,7 +256,7 @@ def _resolve_backend(name):
     return fn
 
 
-def _parse_step_spec(spec):
+def _parse_step_spec(spec, label="dense_steps"):
     """Parse a user-facing step spec ("0,2,4-6") into a frozenset of 0-based
     step indices. Blank input returns an empty set. A bad token is skipped
     with a warning rather than raising -- a typo here must not kill the run.
@@ -271,9 +276,66 @@ def _parse_step_spec(spec):
             else:
                 steps.add(int(token))
         except ValueError:
-            log.warning("[H3Utils] SLA: ignoring unparsable dense_steps "
-                        "token %r", token)
+            log.warning("[H3Utils] SLA: ignoring unparsable %s "
+                        "token %r", label, token)
     return frozenset(steps)
+
+
+def _resolve_config_path(name):
+    """Absolute path, or a file name inside ComfyUI's loras folder."""
+    name = str(name or "").strip().strip('"').strip("'")
+    if not name:
+        return None
+    if os.path.isfile(name):
+        return name
+    try:
+        import folder_paths
+        path = folder_paths.get_full_path("loras", name)
+        if path:
+            return path
+    except Exception:  # noqa: BLE001 - lookup is best effort
+        pass
+    return None
+
+
+def _dense_layers_from_config(name):
+    """Block indices an attention-config file keeps OFF the sparse path.
+
+    Reads the ``comfy_attention.config`` tensors of an attention-config
+    safetensors file (one small U8 JSON tensor per block, as published for
+    MiniMax-H3) and returns every block whose ``attention`` is not
+    ``comfy_kitchen_sol`` -- i.e. the layers that file runs as plain INT8
+    attention. Only the safetensors header and those few bytes are read, so
+    neither torch nor safetensors is needed, and nothing is applied to the model.
+    """
+    path = _resolve_config_path(name)
+    if path is None:
+        log.warning("[H3Utils] SLA: layer_map_file %r not found (absolute path "
+                    "or a file in the loras folder).", name)
+        return frozenset()
+    dense = set()
+    try:
+        with open(path, "rb") as f:
+            (header_len,) = struct.unpack("<Q", f.read(8))
+            header = json.loads(f.read(header_len))
+            base = 8 + header_len
+            for key, info in header.items():
+                m = re.search(r"blocks\.(\d+)\.", key)
+                if key == "__metadata__" or not m \
+                        or not key.endswith("comfy_attention.config"):
+                    continue
+                start, stop = info["data_offsets"]
+                f.seek(base + start)
+                cfg = json.loads(f.read(stop - start).decode("utf-8"))
+                if cfg.get("attention") != "comfy_kitchen_sol":
+                    dense.add(int(m.group(1)))
+    except Exception:  # noqa: BLE001 - a bad file must not kill the run
+        log.exception("[H3Utils] SLA: could not read layer_map_file %r; "
+                      "ignoring it.", path)
+        return frozenset()
+    log.info("[H3Utils] SLA: layer_map_file %s -> %d dense layers: %s",
+             os.path.basename(path), len(dense), sorted(dense))
+    return frozenset(dense)
 
 
 def _new_state():
@@ -293,6 +355,11 @@ def _new_state():
         "failed": None,    # first kernel failure, if any
         "fp16_saved": None,     # (fp16, bf16) matmul reduction flags to restore
         "call_idx": 0,       # this step's call count, for stabilize_motion
+        "layer_idx": 0,      # this step's main-attention call count (block index)
+        "map_dense": 0,      # calls sent to the dense backend by the layer map
+        "audio_q_calls": 0,  # sparse calls that got exact audio query rows
+        "audio_q_rows": 0,   # rows made exact per such call (last seen)
+        "audio_q_failed": None,
         "prev_lut": {},      # call_idx -> last sparse lut, for stabilize_motion
     }
 
@@ -301,6 +368,9 @@ def _reset_run_state(state):
     """Reset per-sampling-run counters while preserving the displaced backend."""
     state["calls"] = 0
     state["dense"] = 0
+    state["map_dense"] = 0
+    state["audio_q_calls"] = 0
+    state["audio_q_rows"] = 0
     state["step"] = 0
     state["n_steps"] = 0
     state["last_step_index"] = None
@@ -340,6 +410,17 @@ def _summarise(state, sparsity, blkq, blkk):
         sparsity * 100.0, state["pinned"], blkq, blkk, state["dense"],
         state["dense_backend"] or "?", state["backend"] or "?",
     )
+    if state["map_dense"]:
+        log.info("[H3Utils] SLA: layer map kept %d attention calls on the dense "
+                 "backend (%s)", state["map_dense"],
+                 state["dense_backend"] or "?")
+    if state["audio_q_calls"]:
+        log.info("[H3Utils] SLA: exact audio queries on %d sparse calls "
+                 "(%d rows each, on %s)", state["audio_q_calls"],
+                 state["audio_q_rows"], state["dense_backend"] or "?")
+    if state["audio_q_failed"] is not None:
+        log.warning("[H3Utils] SLA: exact audio queries failed and were "
+                    "skipped: %s", state["audio_q_failed"])
     if state["failed"] is not None:
         log.warning("[H3Utils] SLA: kernel fell back to dense at least once: %s",
                     state["failed"])
@@ -347,7 +428,8 @@ def _summarise(state, sparsity, blkq, blkk):
 
 def _make_override(state, sparsity_ratio, blkq, blkk, min_seq_len,
                    protect_audio=True, dense_fn=None, stabilize_motion=False,
-                   reference_sparsity=None):
+                   reference_sparsity=None, dense_layers=frozenset(),
+                   exact_audio_queries=False, key_grouping="off"):
     """``dense_fn``, when not None, is a specific backend (e.g. always
     ``attention_pytorch``) that every dense fall-through uses instead of
     ``func``. Without it, ``func`` is whatever ``optimized_attention``
@@ -388,15 +470,30 @@ def _make_override(state, sparsity_ratio, blkq, blkk, min_seq_len,
         # through. The min_seq_len guard is what keeps the 2-block token refiner
         # (S = text length, a few hundred) and lower-resolution runs on dense
         # attention, where block sparsity would cost more than it saves.
+        main_attn = (
+            skip_reshape
+            and mask is None
+            and q.ndim == 4
+            and q.shape[-1] == _H3_HEAD_DIM
+            and q.shape[2] >= min_seq_len
+        )
+        # Block index = position among the packed self-attention calls of this
+        # step. Counted before any other guard, so dense steps and dtype
+        # fall-throughs cannot shift it; the refiner never reaches this count.
+        layer = -1
+        if main_attn:
+            layer = state["layer_idx"]
+            state["layer_idx"] = layer + 1
+
         if (
-            not skip_reshape
-            or mask is not None
-            or q.ndim != 4
-            or q.shape[-1] != _H3_HEAD_DIM
+            not main_attn
             or q.dtype not in _OK_DTYPES
-            or q.shape[2] < min_seq_len
             or to.get("_h3sla_dense", False)
         ):
+            return dense()
+
+        if layer in dense_layers:
+            state["map_dense"] += 1
             return dense()
 
         try:
@@ -438,11 +535,33 @@ def _make_override(state, sparsity_ratio, blkq, blkk, min_seq_len,
                 kb = kb.to(_SPARSE_COMPUTE_DTYPE)
                 vb = vb.to(_SPARSE_COMPUTE_DTYPE)
 
+            # Regroup the video rows so each key block holds similar keys.
+            # Text/audio/reference rows keep their positions, so the protected
+            # ranges stay valid.
+            order = None
+            if key_grouping != "off":
+                start = max(
+                    [int(to.get("_h3sla_prefix", 0) or 0)]
+                    + [int(r[1]) for r in (protected_ranges or ())]
+                    + [int(r[1]) for r in (reference_ranges or ())]
+                )
+                start = (start + blkk - 1) // blkk * blkk
+                order = key_order(qb, kb, start, blkk)
+            # block numbers mean something different every call once regrouped
+            sticky = stabilize_motion and order is None
+
             call_idx = state["call_idx"]
             state["call_idx"] = call_idx + 1
-            prev_lut = state["prev_lut"].get(call_idx) if stabilize_motion else None
+            prev_lut = state["prev_lut"].get(call_idx) if sticky else None
 
-            if stabilize_motion:
+            if order is not None:
+                # only the summary line needs topk here
+                nk = (S + blkk - 1) // blkk
+                topk = max(1, min(nk, int(topk_ratio * nk)))
+                topk = min(nk, topk + sum(
+                    last - first for first, last in get_protected_block_ranges(
+                        prefix, protected_ranges, blkk, nk)))
+            elif sticky:
                 lut, topk, history = get_block_map(
                     qb, kb, topk_ratio, blkq, blkk,
                     protect_upto=prefix, prev_lut=prev_lut,
@@ -463,10 +582,48 @@ def _make_override(state, sparsity_ratio, blkq, blkk, min_seq_len,
                     reference_ranges=reference_ranges,
                     reference_sparsity=reference_sparsity,
                 )
-            out = block_sparse_attention(qb, kb, vb, lut, topk, blkq, blkk)
+            if order is None:
+                out = block_sparse_attention(qb, kb, vb, lut, topk, blkq, blkk)
+            else:
+                out = grouped_attention(
+                    qb, kb, vb, order, start, topk_ratio, blkq, blkk,
+                    summary=key_grouping == "group+summary",
+                    protect_upto=prefix, protect_ranges=protected_ranges,
+                    reference_ranges=reference_ranges,
+                    reference_sparsity=reference_sparsity)
 
             if out.dtype != orig_dtype:
                 out = out.to(orig_dtype)
+
+            # Exact audio queries: the sparse kernel routes whole query blocks,
+            # so audio rows share a top-k with whatever else sits in their
+            # block. Recompute just the target-audio query blocks against ALL
+            # keys on the dense backend and overwrite those rows. Audio is
+            # ~1% of the sequence, so this is a small dense call per layer.
+            # Isolated from the sparse result: a failure here is logged once
+            # and the sparse output is kept.
+            if exact_audio_queries:
+                try:
+                    rows = 0
+                    for a_start, a_stop in to.get("_h3sla_audio_query_ranges") or ():
+                        a0 = max(0, (int(a_start) // blkq) * blkq)
+                        a1 = min(S, -(-int(a_stop) // blkq) * blkq)
+                        if a1 <= a0:
+                            continue
+                        exact = (dense_fn or func)(
+                            q[:, :, a0:a1, :], k, v, heads, mask=None,
+                            attn_precision=attn_precision, skip_reshape=True,
+                            skip_output_reshape=True, **kwargs)
+                        out[:, a0:a1] = exact.transpose(1, 2).to(out.dtype)
+                        rows += a1 - a0
+                    if rows:
+                        state["audio_q_calls"] += 1
+                        state["audio_q_rows"] = rows
+                except Exception as exc:  # noqa: BLE001 - keep the sparse result
+                    if state["audio_q_failed"] is None:
+                        state["audio_q_failed"] = "%s: %s" % (exc.__class__.__name__, exc)
+                        log.warning("[H3Utils] SLA exact audio queries failed; "
+                                    "keeping the sparse output", exc_info=True)
 
             state["calls"] += 1
             state["seq"] = S
@@ -721,6 +878,7 @@ def _make_wrapper(state, sparsity_ratio, blkq, blkk, dense_last_steps,
         # some), since call_idx identifies a layer by its position within one
         # step's sequence of override() calls, not across the whole run.
         state["call_idx"] = 0
+        state["layer_idx"] = 0
 
         if disable_fp16_accum:
             if state["fp16_saved"] is None:
@@ -742,6 +900,7 @@ def _make_wrapper(state, sparsity_ratio, blkq, blkk, dense_last_steps,
         prefix = 0
         protected_ranges = []
         reference_ranges = []
+        audio_query_ranges = []
         layout = minimax_payload.get("layout") if minimax_payload else None
         text_token_tags = (
             minimax_payload.get("text_token_tags") if minimax_payload else None
@@ -760,6 +919,8 @@ def _make_wrapper(state, sparsity_ratio, blkq, blkk, dense_last_steps,
                     )
             elif kind in ("ref_audio", "audio"):
                 protected_ranges.append((int(start), int(stop)))
+                if kind == "audio":
+                    audio_query_ranges.append((int(start), int(stop)))
             elif (
                 reference_quota_enabled
                 and kind in ("cond", "ref_img", "ref_video", "video_ref")
@@ -770,6 +931,7 @@ def _make_wrapper(state, sparsity_ratio, blkq, blkk, dense_last_steps,
         to["_h3sla_prefix"] = prefix
         to["_h3sla_protected_ranges"] = tuple(protected_ranges)
         to["_h3sla_reference_ranges"] = tuple(reference_ranges)
+        to["_h3sla_audio_query_ranges"] = tuple(audio_query_ranges)
         to["_h3sla_stabilize_query_from"] = prefix
 
         step0 = state["step"] - 1  # 0-based, for dense_steps membership
@@ -832,7 +994,8 @@ def _make_wrapper(state, sparsity_ratio, blkq, blkk, dense_last_steps,
 def patch_h3_sla(model, sparsity_ratio=0.90, block_size=64, min_seq_len=8192,
                  dense_last_steps=0, protect_audio=True, dense_backend="comfy_kitchen",
                  dense_steps="", disable_fp16_accum=True, stabilize_motion=False,
-                 reference_protection="Off"):
+                 reference_protection="Off", dense_layers="", layer_map_file="",
+                 exact_audio_queries=False, key_grouping="off"):
     """Return a clone of ``model`` whose H3 self-attention runs block-sparse.
 
     Weights are untouched; this only installs an attention override and a
@@ -868,6 +1031,15 @@ def patch_h3_sla(model, sparsity_ratio=0.90, block_size=64, min_seq_len=8192,
     ``Off`` leaves references to global top-k, ``True`` guarantees all of them,
     and ``Light`` guarantees the best 15% of every reference range without
     displacing ordinary video choices.
+
+    ``dense_layers`` ("22,24,31-36") and ``layer_map_file`` (an attention-config
+    safetensors, see ``_dense_layers_from_config``) name 0-based H3 blocks that
+    skip SLA entirely and run on ``dense_backend`` instead, on every step. The
+    two are merged. Blank = every block is sparse, as before.
+
+    ``exact_audio_queries`` recomputes the target-audio query blocks of every
+    sparse layer against all keys on the dense backend (H3's ``sink_queries:
+    "audio"``). Cheap on a fast dense backend (sage), noticeable on quad.
     """
     blkq = int(block_size)
     # BLKK=64 is not a typo. On sm_120 the 128x128 tile needs 160 KB of shared
@@ -882,6 +1054,10 @@ def patch_h3_sla(model, sparsity_ratio=0.90, block_size=64, min_seq_len=8192,
         reference_protection
     )
     protect_audio = _resolve_audio_protection(protect_audio)
+    dense_layer_set = set(_parse_step_spec(dense_layers, "dense_layers"))
+    if layer_map_file:
+        dense_layer_set |= _dense_layers_from_config(layer_map_file)
+    dense_layer_set = frozenset(dense_layer_set)
 
     state = _new_state()
     patched = model.clone()
@@ -891,8 +1067,12 @@ def patch_h3_sla(model, sparsity_ratio=0.90, block_size=64, min_seq_len=8192,
         state, float(sparsity_ratio), blkq, blkk, int(min_seq_len),
         protect_audio=protect_audio, dense_fn=dense_fn,
         stabilize_motion=bool(stabilize_motion),
-        reference_sparsity=reference_sparsity)
+        reference_sparsity=reference_sparsity,
+        dense_layers=dense_layer_set,
+        exact_audio_queries=bool(exact_audio_queries),
+        key_grouping=key_grouping)
     patched.model_options["transformer_options"] = to
+    log.info("[H3Utils] SLA key_grouping=%s", key_grouping)
 
     patched.add_wrapper_with_key(
         "diffusion_model", "h3_sla_state",
@@ -906,11 +1086,13 @@ def patch_h3_sla(model, sparsity_ratio=0.90, block_size=64, min_seq_len=8192,
         "[H3Utils] SLA installed | sparsity=%.2f | BLK=%dx%d | min_seq_len=%d | "
         "dense_last_steps=%d | dense_steps=%s | dense_backend=%s | "
         "protect_audio=%s | reference_protection=%s%s | "
-        "disable_fp16_accum=%s | stabilize_motion=%s",
+        "disable_fp16_accum=%s | stabilize_motion=%s | map_dense_layers=%d | "
+        "exact_audio_queries=%s",
         sparsity_ratio, blkq, blkk, min_seq_len, dense_last_steps,
         sorted(dense_step_set) or "-", dense_backend, protect_audio,
         reference_mode,
         ("(%.2f)" % reference_sparsity) if reference_sparsity is not None else "",
-        disable_fp16_accum, stabilize_motion,
+        disable_fp16_accum, stabilize_motion, len(dense_layer_set),
+        bool(exact_audio_queries),
     )
     return patched

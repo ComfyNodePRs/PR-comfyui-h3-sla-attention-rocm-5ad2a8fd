@@ -204,13 +204,13 @@ class H3SLAAttention(io.ComfyNode):
                         "in ordinary top-k."
                         "Default Off preserves the precise "
                         "audio patch's fastest behaviour.")),
-                io.Boolean.Input("enable_dense_layers", default=True,
+                io.Boolean.Input("enable_dense_layers", default=False,
                     label_on="on", label_off="off",
                     optional=True,
                     tooltip=(
                         "Apply the dense_layers list below. Off keeps the text "
                         "but runs those blocks sparse like the rest.")),
-                io.String.Input("dense_layers", default="", optional=True,
+                io.String.Input("dense_layers", default="22,24,31-36,38-42,49", optional=True,
                     tooltip=(
                         "0-based H3 block indices that skip SLA on every step "
                         "and run on dense_backend instead -- e.g. "
@@ -250,7 +250,7 @@ class H3SLAAttention(io.ComfyNode):
                 enabled=True, dense_steps="", dense_backend="comfy_kitchen",
                 disable_fp16_accum=True, stabilize_motion=False,
                 h3_cache=False, reference_protection=False,
-                enable_dense_layers=True, dense_layers="",
+                enable_dense_layers=False, dense_layers="22,24,31-36,38-42,49",
                 exact_audio_queries=False,
                 key_grouping="off") -> io.NodeOutput:
         if h3_cache:

@@ -204,6 +204,42 @@ class H3SLAAttention(io.ComfyNode):
                         "in ordinary top-k."
                         "Default Off preserves the precise "
                         "audio patch's fastest behaviour.")),
+                io.Boolean.Input("enable_dense_layers", default=True,
+                    label_on="on", label_off="off",
+                    optional=True,
+                    tooltip=(
+                        "Apply the dense_layers list below. Off keeps the text "
+                        "but runs those blocks sparse like the rest.")),
+                io.String.Input("dense_layers", default="", optional=True,
+                    tooltip=(
+                        "0-based H3 block indices that skip SLA on every step "
+                        "and run on dense_backend instead -- e.g. "
+                        "'22,24,31-36,38-42,49'. Pick a sage:* dense_backend "
+                        "for these, otherwise they use whatever attention is "
+                        "globally active. Blank = all blocks sparse. Ignored "
+                        "while enable_dense_layers is off.")),
+                io.Boolean.Input("exact_audio_queries", default=False,
+                    label_on="exact", label_off="sparse (as before)",
+                    optional=True,
+                    tooltip=(
+                        "Target-audio query rows (rounded out to whole query "
+                        "blocks) attend ALL keys exactly on every sparse "
+                        "layer, via dense_backend. protect_audio only pins "
+                        "which keys everyone sees; this fixes the audio "
+                        "rows' own routing. Audio is ~1% of the sequence, so "
+                        "it is cheap on sage (~2 s per step est.) but costs "
+                        "~0.5 s per layer on quad-cross-attention -- pin a "
+                        "sage:* dense_backend first. Stacks with dense_layers.")),
+                io.Combo.Input("key_grouping",
+                    options=["off", "group", "group+summary"],
+                    default="off", optional=True,
+                    tooltip=(
+                        "Experimental (Spark-Attn). group: regroup video tokens "
+                        "per head so each key block holds similar keys. "
+                        "group+summary: also let every skipped block contribute "
+                        "one weighted summary key. Both add time at the same "
+                        "sparsity; the point is to raise sparsity. "
+                        "stabilize_motion is ignored when grouping.")),
             ],
             outputs=[io.Model.Output()],
         )
@@ -213,7 +249,10 @@ class H3SLAAttention(io.ComfyNode):
                 min_seq_len=8192, dense_last_steps=1, protect_audio=True,
                 enabled=True, dense_steps="", dense_backend="comfy_kitchen",
                 disable_fp16_accum=True, stabilize_motion=False,
-                h3_cache=False, reference_protection=False) -> io.NodeOutput:
+                h3_cache=False, reference_protection=False,
+                enable_dense_layers=True, dense_layers="",
+                exact_audio_queries=False,
+                key_grouping="off") -> io.NodeOutput:
         if h3_cache:
             try:
                 from .h3_cache import patch_h3_cache
@@ -239,6 +278,9 @@ class H3SLAAttention(io.ComfyNode):
                 protect_audio=protect_audio,
                 stabilize_motion=stabilize_motion,
                 reference_protection=("Light" if reference_protection else "Off"),
+                dense_layers=dense_layers if enable_dense_layers else "",
+                exact_audio_queries=exact_audio_queries,
+                key_grouping=key_grouping,
             )
         except Exception:                                # noqa: BLE001
             # Triton missing, an incompatible GPU, a ComfyUI API change -- none

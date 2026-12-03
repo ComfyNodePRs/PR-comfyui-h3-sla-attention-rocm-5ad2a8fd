@@ -582,15 +582,50 @@ def _make_override(state, sparsity_ratio, blkq, blkk, min_seq_len,
                     reference_ranges=reference_ranges,
                     reference_sparsity=reference_sparsity,
                 )
-            if order is None:
-                out = block_sparse_attention(qb, kb, vb, lut, topk, blkq, blkk)
-            else:
-                out = grouped_attention(
-                    qb, kb, vb, order, start, topk_ratio, blkq, blkk,
-                    summary=key_grouping == "group+summary",
-                    protect_upto=prefix, protect_ranges=protected_ranges,
-                    reference_ranges=reference_ranges,
-                    reference_sparsity=reference_sparsity)
+            # ---- RiverField local patch v2: native Sol-Attn instead of Triton ----
+            # Both Triton kernels (kernel.block_sparse_attention and
+            # spark.grouped_attention) wedge gfx1151 once the packed sequence
+            # grows past roughly 50k tokens: the dispatch never retires, the
+            # kernel logs "ring gfx_0.0.0 timeout" and the ring reset kills the
+            # desktop session. comfy-kitchen ships the same SLA-style top-k
+            # routing as a native HIP kernel. Same sparsity, no Triton.
+            try:
+                import comfy_kitchen
+
+                nk_sol = max(1, (int(kb.shape[1]) + blkk - 1) // blkk)
+                sink_sol = (
+                    [0, min(nk_sol, (prefix + blkk - 1) // blkk)]
+                    if prefix > 0 else None
+                )
+                if not getattr(comfy_kitchen.sol_attn, "_riverfield_logged", False):
+                    log.info(
+                        "[H3Utils] SLA: sparse path = sol_attn (comfy-kitchen HIP), "
+                        "tail=True -- Triton kernel bypassed"
+                    )
+                    comfy_kitchen.sol_attn._riverfield_logged = True
+                out = comfy_kitchen.sol_attn(
+                    qb, kb, vb,
+                    scale=None,
+                    topk_ratio=topk_ratio,
+                    tail=True,
+                    sink_blocks=sink_sol,
+                )
+            except Exception as _sol_error:  # noqa: BLE001
+                log.warning(
+                    "[H3Utils] SLA: sol_attn unavailable (%s); falling back to "
+                    "the Triton kernel -- this is the path that can wedge the GPU",
+                    _sol_error,
+                )
+                if order is None:
+                    out = block_sparse_attention(qb, kb, vb, lut, topk, blkq, blkk)
+                else:
+                    out = grouped_attention(
+                        qb, kb, vb, order, start, topk_ratio, blkq, blkk,
+                        summary=key_grouping == "group+summary",
+                        protect_upto=prefix, protect_ranges=protected_ranges,
+                        reference_ranges=reference_ranges,
+                        reference_sparsity=reference_sparsity)
+            # ---- end RiverField local patch v2 ----------------------------------
 
             if out.dtype != orig_dtype:
                 out = out.to(orig_dtype)

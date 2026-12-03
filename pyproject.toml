@@ -1,10 +1,16 @@
 [project]
-name = "comfyui-h3-sla-attention-rocm"
-description = "Block-sparse attention for MiniMax-H3 in ComfyUI for ROCM."
+name = "riverfield-sla-attention"
+description = "Block-sparse attention for MiniMax-H3 in ComfyUI on ROCm, routed through comfy-kitchen sol_attn instead of the Triton kernels."
 version = "1.0.0"
 license = "MIT"
 
 [project.urls]
-Repository = "https://github.com/patientx/ComfyUI-PlagueKind-Nodes-only-sparse"
-Documentation = "https://github.com/patientx/ComfyUI-PlagueKind-Nodes-only-sparse#readme"
-"Bug Tracker" = "https://github.com/patientx/ComfyUI-PlagueKind-Nodes-only-sparse/issues"
+Repository = "https://github.com/ai-joe-git/comfyui-h3-sla-attention-rocm"
+Documentation = "https://github.com/ai-joe-git/comfyui-h3-sla-attention-rocm#readme"
+"Bug Tracker" = "https://github.com/ai-joe-git/comfyui-h3-sla-attention-rocm/issues"
+
+[tool.comfy]
+PublisherId = "ai-joe-git"
+DisplayName = "RiverField H3 SLA Attention (ROCm)"
+Icon = ""
+includes = []

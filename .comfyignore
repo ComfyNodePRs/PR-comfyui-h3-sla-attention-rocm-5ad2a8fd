@@ -1,0 +1,9 @@
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+tests/
+node.zip
+.DS_Store
+*.orig-v2
+*.orig-riverfield
